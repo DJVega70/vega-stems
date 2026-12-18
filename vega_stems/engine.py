@@ -141,8 +141,11 @@ class Engine:
     @staticmethod
     def gpu_info() -> dict:
         """What GPU acceleration is available. Safe to call without models."""
-        info = {"directml": False, "name": "", "onnx_dml": False}
+        info = {"directml": False, "name": "", "onnx_dml": False, "torch": "", "error": ""}
         try:
+            import torch
+
+            info["torch"] = torch.__version__
             import torch_directml  # noqa
 
             if torch_directml.is_available():
@@ -151,8 +154,9 @@ class Engine:
                     info["name"] = torch_directml.device_name(torch_directml.default_device())
                 except Exception:
                     info["name"] = "DirectML GPU"
-        except Exception:
-            pass
+        except Exception as e:
+            log.exception("GPU detection failed")
+            info["error"] = f"{type(e).__name__}: {e}"
         try:
             import onnxruntime as ort
 

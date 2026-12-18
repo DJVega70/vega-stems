@@ -24,7 +24,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip wheel
-          pip install -r requirements.txt pyinstaller==6.11.1 pytest
+          pip install -r requirements.txt pyinstaller pyinstaller-hooks-contrib pytest
           pip list
 
       - name: Unit tests
@@ -90,6 +90,8 @@ jobs:
             }
           }
           Run @('--cli','--gpu-info','--json','smoke\gpu.json') 'smoke\gpu.json'
+          $g = Get-Content smoke\gpu.json | ConvertFrom-Json
+          if (-not $g.torch) { throw "PyTorch failed to load in the packaged app: $($g.error)" }
           Run @('--cli','smoke\test_song.wav','--quality','fast','--device','cpu','--out','smoke\out','--json','smoke\fast.json') 'smoke\fast.json'
           Run @('--cli','smoke\test_song.wav','--mode','six','--device','cpu','--out','smoke\out6','--json','smoke\six.json') 'smoke\six.json'
           $six = Get-Content smoke\six.json | ConvertFrom-Json

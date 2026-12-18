@@ -80,6 +80,7 @@ jobs:
           "{0:N0} MB" -f ((Get-ChildItem dist\VegaStems -Recurse | Measure-Object Length -Sum).Sum / 1MB)
 
       - name: Smoke test the packaged app (real models, CPU)
+        timeout-minutes: 20
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force smoke | Out-Null
@@ -104,6 +105,7 @@ jobs:
           if ($n -lt 6) { throw "expected 6 stems" }
 
       - name: Open the real window (GUI self-test)
+        timeout-minutes: 4
         shell: pwsh
         run: |
           $env:VEGA_SELFTEST_MS = "25000"

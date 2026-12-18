@@ -650,9 +650,10 @@ class MainWindow(QMainWindow):
             return
         path = cur.data(Qt.UserRole)
         self.current_stem = path
-        self.player.stop()
-        self.play_btn.setText("▶  Play")
-        self.player.setSource(QUrl.fromLocalFile(path))
+        if self.player is not None:
+            self.player.stop()
+            self.play_btn.setText("▶  Play")
+            self.player.setSource(QUrl.fromLocalFile(path))
         if path in self.spec_cache:
             self.spec.set_image(self.spec_cache[path])
         else:
@@ -684,8 +685,13 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ playback
     def _setup_player(self):
-        from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-
+        self.player = None
+        try:
+            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+        except Exception:  # playback is optional: never let it stop the app from opening
+            self.play_btn.setEnabled(False)
+            self.play_btn.setToolTip("Playback unavailable in this build")
+            return
         self.player = QMediaPlayer(self)
         self.audio_out = QAudioOutput(self)
         self.player.setAudioOutput(self.audio_out)
@@ -693,7 +699,7 @@ class MainWindow(QMainWindow):
         self.player.playbackStateChanged.connect(self._state_changed)
 
     def _toggle_play(self):
-        if not self.current_stem:
+        if not self.current_stem or self.player is None:
             return
         from PySide6.QtMultimedia import QMediaPlayer
 
@@ -712,6 +718,8 @@ class MainWindow(QMainWindow):
         self.spec.set_position(ms / dur if dur > 0 else -1)
 
     def _seek(self, frac):
+        if self.player is None:
+            return
         dur = self.player.duration()
         if dur > 0:
             self.player.setPosition(int(frac * dur))
@@ -745,6 +753,18 @@ def run_gui(argv):
     app.setStyleSheet(STYLE)
     w = MainWindow()
     w.show()
+    if "--selftest" in argv:
+        # CI check: the real window opens, the worker starts and reports the GPU, then quit.
+        result = {"ok": False}
+
+        def check():
+            result["ok"] = bool(w.gpu) and w.player is not None
+            print("selftest gpu:", w.gpu, "player:", w.player is not None, flush=True)
+            w.close()
+            app.exit(0 if result["ok"] else 3)
+
+        QTimer.singleShot(int(os.environ.get("VEGA_SELFTEST_MS", "20000")), check)
+        return app.exec()
     files = [a for a in argv[1:] if os.path.exists(a)]
     if files:
         w.add_paths(files)

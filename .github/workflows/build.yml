@@ -103,6 +103,14 @@ jobs:
           Write-Host "6-stem run produced $n stems"
           if ($n -lt 6) { throw "expected 6 stems" }
 
+      - name: Open the real window (GUI self-test)
+        shell: pwsh
+        run: |
+          $env:VEGA_SELFTEST_MS = "25000"
+          $p = Start-Process -FilePath dist\VegaStems\VegaStems.exe -ArgumentList '--selftest' -Wait -PassThru
+          Write-Host "GUI self-test exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "The Vega Stems window failed to open (exit $($p.ExitCode))" }
+
       - name: Make sure Inno Setup is installed
         shell: pwsh
         run: |

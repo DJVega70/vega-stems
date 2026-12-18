@@ -56,7 +56,10 @@ jobs:
             --collect-all rotary_embedding_torch `
             --collect-all ml_collections `
             --collect-all samplerate `
-            --collect-data librosa `
+            --collect-all librosa `
+            --collect-all soxr `
+            --collect-all lazy_loader `
+            --collect-all audioread `
             --collect-data resampy `
             --collect-submodules julius `
             --collect-submodules einops `
@@ -73,6 +76,7 @@ jobs:
             --exclude-module tkinter `
             --exclude-module matplotlib
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem dist\VegaStems\_internal\soxr | Format-Table Name, Length
           "{0:N0} MB" -f ((Get-ChildItem dist\VegaStems -Recurse | Measure-Object Length -Sum).Sum / 1MB)
 
       - name: Smoke test the packaged app (real models, CPU)

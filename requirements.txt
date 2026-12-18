@@ -1,0 +1,5 @@
+# Windows x64, Python 3.11 (torch-directml supports 3.8-3.12)
+audio-separator[dml]==0.49.1
+PySide6-Essentials>=6.7,<6.10
+soundfile>=0.12
+numpy>=2

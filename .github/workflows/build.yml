@@ -1,0 +1,128 @@
+name: Build Vega Stems
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip wheel
+          pip install -r requirements.txt pyinstaller==6.11.1 pytest
+          pip list
+
+      - name: Unit tests
+        run: python -m pytest -q tests
+
+      - name: Get ffmpeg
+        shell: pwsh
+        run: |
+          $u = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          Invoke-WebRequest $u -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_x
+          New-Item -ItemType Directory -Force ffmpeg | Out-Null
+          Copy-Item (Get-ChildItem ffmpeg_x -Recurse -Filter ffmpeg.exe | Select-Object -First 1).FullName ffmpeg\ffmpeg.exe
+          .\ffmpeg\ffmpeg.exe -version | Select-Object -First 1
+
+      - name: Freeze app (PyInstaller)
+        shell: pwsh
+        run: |
+          pyinstaller run_vega_stems.py --name VegaStems --windowed --noconfirm --clean `
+            --icon assets\vega-stems.ico `
+            --add-data "assets;assets" `
+            --add-binary "ffmpeg\ffmpeg.exe;ffmpeg" `
+            --collect-all audio_separator `
+            --collect-all torch_directml `
+            --collect-all onnxruntime `
+            --collect-all onnx2torch `
+            --collect-all diffq `
+            --collect-all beartype `
+            --collect-all rotary_embedding_torch `
+            --collect-all ml_collections `
+            --collect-all samplerate `
+            --collect-data librosa `
+            --collect-data resampy `
+            --collect-submodules julius `
+            --collect-submodules einops `
+            --copy-metadata audio-separator `
+            --copy-metadata torch `
+            --copy-metadata torch-directml `
+            --copy-metadata onnxruntime-directml `
+            --copy-metadata librosa `
+            --copy-metadata numpy `
+            --copy-metadata tqdm `
+            --copy-metadata requests `
+            --copy-metadata packaging `
+            --copy-metadata pyyaml `
+            --exclude-module tkinter `
+            --exclude-module matplotlib
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "{0:N0} MB" -f ((Get-ChildItem dist\VegaStems -Recurse | Measure-Object Length -Sum).Sum / 1MB)
+
+      - name: Smoke test the packaged app (real models, CPU)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force smoke | Out-Null
+          python -c "import numpy as np, soundfile as sf; sr=44100; t=np.arange(sr*12)/sr; v=0.3*np.sin(2*np.pi*220*t)*(np.sin(2*np.pi*2*t)>0); d=0.3*np.sign(np.sin(2*np.pi*2*t))*np.exp(-30*(t%0.5)); x=np.stack([v+d,v+d],1).astype('float32'); sf.write('smoke/test_song.wav', x, sr)"
+          function Run($argsList, $json) {
+            $p = Start-Process -FilePath dist\VegaStems\VegaStems.exe -ArgumentList $argsList -Wait -PassThru -NoNewWindow
+            if (Test-Path $json) { Get-Content $json }
+            if ($p.ExitCode -ne 0) {
+              $log = "$env:LOCALAPPDATA\Vega Productions\Vega Stems\vega-stems.log"
+              if (Test-Path $log) { Get-Content $log -Tail 80 }
+              throw "VegaStems exited with $($p.ExitCode)"
+            }
+          }
+          Run @('--cli','--gpu-info','--json','smoke\gpu.json') 'smoke\gpu.json'
+          Run @('--cli','smoke\test_song.wav','--quality','fast','--device','cpu','--out','smoke\out','--json','smoke\fast.json') 'smoke\fast.json'
+          Run @('--cli','smoke\test_song.wav','--mode','six','--device','cpu','--out','smoke\out6','--json','smoke\six.json') 'smoke\six.json'
+          $six = Get-Content smoke\six.json | ConvertFrom-Json
+          $n = ($six[0].stems.PSObject.Properties | Measure-Object).Count
+          Write-Host "6-stem run produced $n stems"
+          if ($n -lt 6) { throw "expected 6 stems" }
+
+      - name: Make sure Inno Setup is installed
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $ver = (python -c "import vega_stems;print(vega_stems.__version__)").Trim()
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver.${{ github.run_number }}" installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "{0:N0} MB" -f ((Get-Item output\VegaStems-Setup.exe).Length / 1MB)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VegaStems-Setup
+          path: output/VegaStems-Setup.exe
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = (python -c "import vega_stems;print(vega_stems.__version__)").Trim()
+          $tag = "v$ver-build${{ github.run_number }}"
+          gh release create $tag output/VegaStems-Setup.exe --repo ${{ github.repository }} `
+            --title "Vega Stems $ver (build ${{ github.run_number }})" `
+            --notes "Download **VegaStems-Setup.exe** below and run it. First use of each separation type downloads its AI model once." `
+            --latest

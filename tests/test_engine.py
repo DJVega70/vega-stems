@@ -1,0 +1,108 @@
+"""Engine tests with a fake separator (no models needed)."""
+import os
+
+import numpy as np
+import soundfile as sf
+
+from vega_stems.engine import (M_DEREVERB, M_INST_BLEED, M_KARAOKE, M_SIX, M_VOX_BEST, M_VOX_BLEEDLESS,
+                               M_VOX_FAST, Engine, JobSettings, plan_passes, stem_from_filename)
+
+STEMS = {
+    M_VOX_BEST: ["Vocals", "Instrumental"],
+    M_VOX_FAST: ["Instrumental", "Vocals"],
+    M_VOX_BLEEDLESS: ["Vocals", "Instrumental"],
+    M_INST_BLEED: ["Instrumental", "Bleed"],
+    M_SIX: ["Vocals", "Drums", "Bass", "Guitar", "Piano", "Other"],
+    M_DEREVERB: ["noreverb", "reverb"],
+    M_KARAOKE: ["Vocals", "Instrumental"],
+}
+
+
+class FakeSep:
+    def __init__(self, device, out, fmt, calls, fail_gpu=False):
+        self.device, self.output_dir, self.fmt, self.calls, self.fail_gpu = device, out, fmt, calls, fail_gpu
+        self.model = None
+
+    def load_model(self, model_filename):
+        self.model = model_filename
+
+    def separate(self, path):
+        if self.fail_gpu and self.device == "gpu":
+            raise RuntimeError("DirectML device lost")
+        self.calls.append((self.device, self.model, os.path.basename(path)))
+        base = os.path.splitext(os.path.basename(path))[0]
+        out = []
+        for st in STEMS[self.model]:
+            name = f"{base}_({st})_{self.model.split('.')[0]}.{self.fmt.lower()}"
+            sf.write(os.path.join(self.output_dir, name), np.zeros((441, 2), np.float32), 44100)
+            out.append(name)  # relative, like audio-separator
+        return out
+
+
+def song(tmp_path):
+    p = tmp_path / "My Song.wav"
+    sf.write(p, np.random.default_rng(0).standard_normal((44100, 2)).astype(np.float32) * 0.1, 44100)
+    return str(p)
+
+
+def make(calls, **kw):
+    return Engine(lambda d, o, f: FakeSep(d, o, f, calls, **kw))
+
+
+def test_stem_name_parse():
+    assert stem_from_filename("My Song_(Vocals)_model_bs.wav") == "Vocals"
+    assert stem_from_filename("a_(b)_(No Reverb)_x.flac") == "No Reverb"
+
+
+def test_vocals_basic(tmp_path):
+    calls = []
+    r = make(calls).run(song(tmp_path), JobSettings(device="cpu"))
+    assert not r.error, r.error
+    assert list(r.stems) == ["Vocals", "Instrumental"]
+    for p in r.stems.values():
+        assert os.path.exists(p) and os.path.basename(p).startswith("My Song - ")
+    assert r.folder.endswith(os.path.join("Vega Stems", "My Song"))
+
+
+def test_clean_six_stems_two_pass(tmp_path):
+    calls = []
+    s = JobSettings(mode="six", clean=True, dereverb=True, split_backing=True, keep_removed=True, device="cpu")
+    r = make(calls).run(song(tmp_path), s)
+    assert not r.error, r.error
+    models = [c[1] for c in calls]
+    assert models == [M_VOX_BEST, M_SIX, M_DEREVERB, M_KARAOKE]
+    # demucs ran on the instrumental from pass 1, not the original mix
+    assert "(Instrumental)" in calls[1][2]
+    assert {"Vocals", "Lead Vocals", "Backing Vocals", "Drums", "Bass", "Guitar", "Piano", "Other",
+            "Reverb"} <= set(r.stems)
+    assert len(plan_passes(s)) == 4
+
+
+def test_clean_vocals(tmp_path):
+    calls = []
+    r = make(calls).run(song(tmp_path), JobSettings(clean=True, device="cpu"))
+    assert [c[1] for c in calls] == [M_VOX_BEST, M_VOX_BLEEDLESS, M_INST_BLEED]
+    assert set(r.stems) == {"Vocals", "Instrumental"}
+
+
+def test_gpu_falls_back_to_cpu(tmp_path):
+    calls = []
+    eng = make(calls, fail_gpu=True)
+    r = eng.run(song(tmp_path), JobSettings(quality="fast", device="auto"))
+    assert not r.error
+    assert calls[0][0] == "cpu" and eng.gpu_failed
+    assert "switched to CPU" in r.device_used
+
+
+def test_gpu_only_reports_error(tmp_path):
+    r = make([], fail_gpu=True).run(song(tmp_path), JobSettings(device="gpu"))
+    assert "DirectML" in r.error
+
+
+def test_cleanup_mode_custom_output(tmp_path):
+    calls = []
+    out = tmp_path / "out"
+    r = make(calls).run(song(tmp_path), JobSettings(mode="cleanup", dereverb=True, device="cpu", output_dir=str(out)))
+    assert not r.error
+    assert list(r.stems) == ["Vocals"]
+    assert r.stems["Vocals"].startswith(str(out))

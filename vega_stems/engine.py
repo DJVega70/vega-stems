@@ -1,0 +1,343 @@
+"""Vega Stems separation engine.
+
+Wraps python-audio-separator so the rest of the app only deals with
+"jobs" (one song + settings) and "stems" (name -> wav file).
+
+Every job runs as a chain of passes. A pass = one model run on one input
+file. Passes write into a scratch folder, then the stems we keep are moved
+into  <output>/<song name>/<song name> - <Stem>.wav
+"""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+log = logging.getLogger("vega_stems")
+
+# --------------------------------------------------------------------------
+# Models (file names as published in the audio-separator model list)
+# --------------------------------------------------------------------------
+M_VOX_BEST = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"  # BS-Roformer Viperx 1297
+M_VOX_FAST = "UVR-MDX-NET-Inst_HQ_3.onnx"  # MDX-Net (ONNX, very fast on DirectML)
+M_VOX_BLEEDLESS = "mel_band_roformer_kim_ft2_bleedless_unwa.ckpt"
+M_INST_BLEED = "mel_band_roformer_bleed_suppressor_v1.ckpt"
+M_SIX = "htdemucs_6s.yaml"
+M_FOUR = "htdemucs_ft.yaml"
+M_DEREVERB = "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt"
+M_DEECHO = "UVR-De-Echo-Normal.pth"
+M_DENOISE = "UVR-DeNoise.pth"
+M_KARAOKE = "mel_band_roformer_karaoke_becruily.ckpt"
+
+MODES = {
+    "vocals": "Vocals + Instrumental",
+    "four": "4 Stems (vocals, drums, bass, other)",
+    "six": "6 Stems (vocals, drums, bass, guitar, piano, other)",
+    "cleanup": "Vocal clean-up only (input is already a vocal)",
+}
+
+AUDIO_EXTS = {".wav", ".mp3", ".flac", ".aif", ".aiff", ".ogg", ".m4a", ".aac", ".wma", ".opus"}
+
+STEM_ORDER = ["Vocals", "Lead Vocals", "Backing Vocals", "Instrumental", "Drums", "Bass",
+              "Guitar", "Piano", "Other", "Reverb", "Echo", "Noise"]
+
+
+@dataclass
+class JobSettings:
+    mode: str = "vocals"  # key of MODES
+    quality: str = "best"  # "best" | "fast"
+    clean: bool = False  # two-pass clean mode
+    dereverb: bool = False
+    deecho: bool = False
+    denoise: bool = False
+    split_backing: bool = False  # lead / backing vocals
+    keep_removed: bool = False  # also save the reverb/echo/noise that was removed
+    device: str = "auto"  # "auto" | "gpu" | "cpu"
+    output_format: str = "WAV"  # "WAV" | "FLAC"
+    output_dir: str = ""  # empty = next to the song, in a "Vega Stems" folder
+
+
+@dataclass
+class JobResult:
+    source: str
+    folder: str = ""
+    stems: dict = field(default_factory=dict)  # stem name -> file path
+    seconds: float = 0.0
+    device_used: str = ""
+    error: str = ""
+
+
+ProgressFn = Callable[[str, float], None]  # (message, fraction 0..1 for the whole job)
+
+
+def default_output_dir(source: str) -> str:
+    return str(Path(source).parent / "Vega Stems")
+
+
+def models_dir() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/.cache")
+    d = os.path.join(base, "Vega Productions", "Vega Stems", "models")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def stem_from_filename(path: str) -> str:
+    """audio-separator names files  <song>_(<Stem>)_<model>.wav  -> 'Stem'."""
+    found = re.findall(r"_\(([^)]+)\)", Path(path).name)
+    return found[-1] if found else Path(path).stem
+
+
+def norm_stem(name: str) -> str:
+    key = re.sub(r"[^a-z]", "", name.lower())
+    table = {
+        "vocals": "Vocals", "vocal": "Vocals", "instrumental": "Instrumental", "inst": "Instrumental",
+        "drums": "Drums", "bass": "Bass", "guitar": "Guitar", "piano": "Piano", "other": "Other",
+        "noreverb": "No Reverb", "reverb": "Reverb", "noecho": "No Echo", "echo": "Echo",
+        "nonoise": "No Noise", "noise": "Noise", "bleed": "Bleed", "karaoke": "Karaoke",
+    }
+    return table.get(key, name.strip().title())
+
+
+def plan_passes(s: JobSettings) -> list[str]:
+    """Human-readable list of the passes a job will run (used for progress + tests)."""
+    p: list[str] = []
+    if s.mode == "vocals":
+        p.append("split")
+        if s.clean:
+            p += ["clean-vocals", "clean-instrumental"]
+    elif s.mode in ("four", "six"):
+        if s.clean:
+            p += ["split", "stems-from-instrumental"]
+        else:
+            p.append("stems")
+    if s.dereverb:
+        p.append("dereverb")
+    if s.deecho:
+        p.append("deecho")
+    if s.denoise:
+        p.append("denoise")
+    if s.split_backing:
+        p.append("backing")
+    return p
+
+
+class Engine:
+    """Runs separation jobs. One Engine lives in the worker process."""
+
+    def __init__(self, separator_factory=None):
+        # separator_factory(device:str, output_dir:str, fmt:str) -> object with
+        # load_model(name) and separate(path) -> list[str]. Injected in tests.
+        self._factory = separator_factory or self._real_separator
+        self._cache: dict = {}  # (device, fmt) -> separator
+        self.gpu_failed = False  # sticky: once DirectML breaks, stay on CPU this session
+
+    # ------------------------------------------------------------------ devices
+    @staticmethod
+    def gpu_info() -> dict:
+        """What GPU acceleration is available. Safe to call without models."""
+        info = {"directml": False, "name": "", "onnx_dml": False}
+        try:
+            import torch_directml  # noqa
+
+            if torch_directml.is_available():
+                info["directml"] = True
+                try:
+                    info["name"] = torch_directml.device_name(torch_directml.default_device())
+                except Exception:
+                    info["name"] = "DirectML GPU"
+        except Exception:
+            pass
+        try:
+            import onnxruntime as ort
+
+            info["onnx_dml"] = "DmlExecutionProvider" in ort.get_available_providers()
+        except Exception:
+            pass
+        return info
+
+    def _devices_for(self, s: JobSettings) -> list[str]:
+        if s.device == "cpu" or self.gpu_failed:
+            return ["cpu"]
+        if s.device == "gpu":
+            return ["gpu"]
+        return ["gpu", "cpu"]
+
+    def _real_separator(self, device: str, output_dir: str, fmt: str):
+        import torch
+        from audio_separator.separator import Separator
+
+        torch.set_num_threads(max(1, os.cpu_count() or 1))
+        return Separator(
+            log_level=logging.WARNING,
+            model_file_dir=models_dir(),
+            output_dir=output_dir,
+            output_format=fmt,
+            use_soundfile=True,
+            use_directml=(device == "gpu"),
+            normalization_threshold=1.0,  # don't re-normalise stems: they must still add back up
+            demucs_params={"segment_size": "Default", "shifts": 2, "overlap": 0.25, "segments_enabled": True},
+        )
+
+    def _separator(self, device: str, fmt: str, scratch: str):
+        key = (device, fmt)
+        sep = self._cache.get(key)
+        if sep is None:
+            sep = self._factory(device, scratch, fmt)
+            self._cache[key] = sep
+        # point every pass at this job's scratch folder
+        sep.output_dir = scratch
+        mi = getattr(sep, "model_instance", None)
+        if mi is not None:
+            mi.output_dir = scratch
+        return sep
+
+    # ------------------------------------------------------------------ passes
+    def _run_model(self, model: str, src: str, s: JobSettings, scratch: str, state: dict) -> dict:
+        """Run one model on one file; returns {stem name: path} (paths inside scratch)."""
+        last_err = None
+        for device in self._devices_for(s):
+            try:
+                sep = self._separator(device, s.output_format, scratch)
+                if getattr(sep, "_vega_loaded", None) != model:
+                    sep.load_model(model_filename=model)
+                    sep._vega_loaded = model
+                    mi = getattr(sep, "model_instance", None)
+                    if mi is not None:
+                        mi.output_dir = scratch
+                files = sep.separate(src)
+                out = {}
+                for f in files:
+                    p = f if os.path.isabs(f) else os.path.join(scratch, f)
+                    out[norm_stem(stem_from_filename(p))] = p
+                if not out:
+                    raise RuntimeError(f"{model} produced no audio")
+                state["device"] = "GPU (DirectML)" if device == "gpu" else "CPU"
+                return out
+            except Exception as e:  # GPU problems -> retry on CPU
+                last_err = e
+                log.exception("pass %s failed on %s", model, device)
+                if device == "gpu":
+                    self.gpu_failed = True
+                    self._cache.pop(("gpu", s.output_format), None)
+                    state["note"] = f"GPU failed ({type(e).__name__}); switched to CPU"
+        raise RuntimeError(f"{model}: {last_err}") from last_err
+
+    # ------------------------------------------------------------------ job
+    def run(self, source: str, s: JobSettings, progress: Optional[ProgressFn] = None,
+            pass_progress_hook: Optional[Callable[[Callable[[float], None]], None]] = None) -> JobResult:
+        t0 = time.time()
+        progress = progress or (lambda m, f: None)
+        res = JobResult(source=source)
+        song = Path(source).stem
+        out_root = Path(s.output_dir or default_output_dir(source))
+        folder = out_root / song
+        folder.mkdir(parents=True, exist_ok=True)
+        res.folder = str(folder)
+        scratch = tempfile.mkdtemp(prefix="vegastems_")
+        steps = plan_passes(s) or ["copy"]
+        state = {"device": "", "note": ""}
+        done = 0
+
+        def step(label: str, model: str, src: str) -> dict:
+            nonlocal done
+            base = done / len(steps)
+            span = 1 / len(steps)
+            progress(f"{label}…", base)
+            if pass_progress_hook:
+                pass_progress_hook(lambda f: progress(f"{label}…", base + span * max(0.0, min(1.0, f))))
+            r = self._run_model(model, src, s, scratch, state)
+            done += 1
+            progress(f"{label} done", done / len(steps))
+            return r
+
+        stems: dict[str, str] = {}
+        removed: dict[str, str] = {}
+        try:
+            if s.mode == "vocals":
+                r = step("Splitting vocals / instrumental", M_VOX_BEST if s.quality == "best" else M_VOX_FAST, source)
+                stems["Vocals"], stems["Instrumental"] = r["Vocals"], r["Instrumental"]
+                if s.clean:
+                    r2 = step("Clean pass: removing music bleed from vocals", M_VOX_BLEEDLESS, stems["Vocals"])
+                    stems["Vocals"] = r2.get("Vocals", stems["Vocals"])
+                    r3 = step("Clean pass: removing vocal bleed from instrumental", M_INST_BLEED, stems["Instrumental"])
+                    stems["Instrumental"] = r3.get("Instrumental", stems["Instrumental"])
+            elif s.mode in ("four", "six"):
+                model = M_SIX if s.mode == "six" else M_FOUR
+                if s.clean:
+                    r = step("Pass 1: pulling out vocals", M_VOX_BEST, source)
+                    stems["Vocals"] = r["Vocals"]
+                    r2 = step("Pass 2: splitting the instrumental", model, r["Instrumental"])
+                    for k, v in r2.items():
+                        if k != "Vocals":
+                            stems[k] = v
+                    if "Vocals" in r2:  # leftover vocal bleed from pass 2 goes into Other
+                        removed["Vocal Bleed"] = r2["Vocals"]
+                else:
+                    stems.update(step("Splitting stems", model, source))
+            elif s.mode == "cleanup":
+                stems["Vocals"] = source
+            else:
+                raise ValueError(f"unknown mode {s.mode}")
+
+            # ---- vocal clean-up chain
+            if "Vocals" in stems:
+                v = stems["Vocals"]
+                if s.dereverb:
+                    r = step("De-reverb", M_DEREVERB, v)
+                    v = r.get("No Reverb", v)
+                    if "Reverb" in r:
+                        removed["Reverb"] = r["Reverb"]
+                if s.deecho:
+                    r = step("De-echo", M_DEECHO, v)
+                    v = r.get("No Echo", v)
+                    if "Echo" in r:
+                        removed["Echo"] = r["Echo"]
+                if s.denoise:
+                    r = step("De-noise", M_DENOISE, v)
+                    v = r.get("No Noise", v)
+                    if "Noise" in r:
+                        removed["Noise"] = r["Noise"]
+                stems["Vocals"] = v
+                if s.split_backing:
+                    r = step("Splitting lead / backing vocals", M_KARAOKE, v)
+                    lead = next((k for k in r if k in ("Vocals", "Lead", "Lead Vocals")), None)
+                    if lead is None:
+                        lead = next(iter(r))
+                    stems["Lead Vocals"] = r[lead]
+                    rest = [k for k in r if k != lead]
+                    if rest:
+                        stems["Backing Vocals"] = r[rest[0]]
+
+            if s.keep_removed:
+                stems.update(removed)
+
+            # ---- move results into the song folder
+            ext = "." + s.output_format.lower()
+            for name, path in stems.items():
+                if s.mode == "cleanup" and path == source:
+                    continue  # nothing was done to the original
+                dest = folder / f"{song} - {name}{ext}"
+                if os.path.abspath(path) == os.path.abspath(source):
+                    shutil.copy2(path, dest)
+                else:
+                    if dest.exists():
+                        dest.unlink()
+                    shutil.move(path, dest)
+                res.stems[name] = str(dest)
+            res.stems = dict(sorted(res.stems.items(),
+                                    key=lambda kv: STEM_ORDER.index(kv[0]) if kv[0] in STEM_ORDER else 99))
+            progress("Done" + (f" — {state['note']}" if state["note"] else ""), 1.0)
+        except Exception as e:
+            log.exception("job failed")
+            res.error = str(e) or type(e).__name__
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+            res.seconds = time.time() - t0
+            res.device_used = state["device"] + (f" ({state['note']})" if state["note"] else "")
+        return res

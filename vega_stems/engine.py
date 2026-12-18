@@ -152,7 +152,7 @@ class Engine:
             if torch_directml.is_available():
                 info["directml"] = True
                 try:
-                    info["name"] = torch_directml.device_name(torch_directml.default_device())
+                    info["name"] = str(torch_directml.device_name(torch_directml.default_device())).replace("\x00", "").strip()
                 except Exception:
                     info["name"] = "DirectML GPU"
         except Exception as e:

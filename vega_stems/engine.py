@@ -25,7 +25,9 @@ log = logging.getLogger("vega_stems")
 # Models (file names as published in the audio-separator model list)
 # --------------------------------------------------------------------------
 M_VOX_BEST = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"  # BS-Roformer Viperx 1297
-M_VOX_FAST = "UVR-MDX-NET-Inst_HQ_3.onnx"  # MDX-Net (ONNX, very fast on DirectML)
+M_VOX_FAST = "UVR-MDX-NET-Inst_HQ_3.onnx"  # legacy single-model fast split (kept for tests/CLI)
+M_GPU_VOCALS = "Kim_Vocal_2.onnx"  # vocal-focused MDX-Net (vocals SDR ~10.2), ONNX on DirectML
+M_GPU_INST = "UVR-MDX-NET-Inst_HQ_4.onnx"  # instrumental-focused MDX-Net (inst SDR ~15.5)
 M_VOX_BLEEDLESS = "mel_band_roformer_kim_ft2_bleedless_unwa.ckpt"
 M_INST_BLEED = "mel_band_roformer_bleed_suppressor_v1.ckpt"
 M_SIX = "htdemucs_6s.yaml"
@@ -59,6 +61,7 @@ class JobSettings:
     split_backing: bool = False  # lead / backing vocals
     keep_removed: bool = False  # also save the reverb/echo/noise that was removed
     device: str = "auto"  # "auto" | "gpu" | "cpu"
+    roformer_gpu: bool = False  # experimental: run Roformer models on DirectML (falls back to CPU)
     output_format: str = "WAV"  # "WAV" | "FLAC"
     output_dir: str = ""  # empty = next to the song, in a "Vega Stems" folder
 
@@ -108,12 +111,12 @@ def plan_passes(s: JobSettings) -> list[str]:
     """Human-readable list of the passes a job will run (used for progress + tests)."""
     p: list[str] = []
     if s.mode == "vocals":
-        p.append("split")
+        p += ["vocals", "instrumental"] if s.quality == "fast" else ["split"]
         if s.clean:
             p += ["clean-vocals", "clean-instrumental"]
     elif s.mode in ("four", "six"):
         if s.clean:
-            p += ["split", "stems-from-instrumental"]
+            p += (["vocals", "instrumental"] if s.quality == "fast" else ["split"]) + ["stems-from-instrumental"]
         else:
             p.append("stems")
     if s.dereverb:
@@ -137,6 +140,7 @@ class Engine:
         self._cache: dict = {}  # (device, fmt) -> separator
         self.gpu_failed = False  # sticky: once DirectML breaks, stay on CPU this session
         self._quality = "best"
+        self.roformer_gpu_failed = False
 
     # ------------------------------------------------------------------ devices
     @staticmethod
@@ -188,6 +192,9 @@ class Engine:
             use_soundfile=True,
             use_directml=(device == "gpu"),
             normalization_threshold=1.0,  # don't re-normalise stems: they must still add back up
+            # denoise runs each MDX model twice (normal + inverted) and cancels the model's own hiss/phasing
+            mdx_params={"hop_length": 1024, "segment_size": 256, "overlap": 0.5, "batch_size": 1,
+                        "enable_denoise": True},
             demucs_params={"segment_size": "Default", "shifts": 1 if self._quality != "max" else 2,
                            "overlap": 0.25, "segments_enabled": True},
             # Roformer windows: 2 halves the work of the model default (4-8) for a tiny quality cost
@@ -212,6 +219,11 @@ class Engine:
     def _run_model(self, model: str, src: str, s: JobSettings, scratch: str, state: dict) -> dict:
         """Run one model on one file; returns {stem name: path} (paths inside scratch)."""
         last_err = None
+        is_roformer = model.endswith(".ckpt")
+        if s.roformer_gpu and is_roformer and not self.roformer_gpu_failed:
+            os.environ["AUDIO_SEPARATOR_FORCE_DML_MDXC"] = "1"
+        else:
+            os.environ.pop("AUDIO_SEPARATOR_FORCE_DML_MDXC", None)
         for device in self._devices_for(s):
             try:
                 sep = self._separator(device, s.output_format, scratch)
@@ -233,7 +245,12 @@ class Engine:
             except Exception as e:  # GPU problems -> retry on CPU
                 last_err = e
                 log.exception("pass %s failed on %s", model, device)
-                if device == "gpu":
+                if device == "gpu" and is_roformer and s.roformer_gpu:
+                    # Roformer on DirectML is experimental: only stop trying it, keep the GPU for MDX-Net
+                    self.roformer_gpu_failed = True
+                    os.environ.pop("AUDIO_SEPARATOR_FORCE_DML_MDXC", None)
+                    state["note"] = "Roformer didn't fit on the GPU; finished it on CPU"
+                elif device == "gpu":
                     self.gpu_failed = True
                     self._cache.pop(("gpu", s.output_format, self._quality), None)
                     state["note"] = f"GPU failed ({type(e).__name__}); switched to CPU"
@@ -270,10 +287,18 @@ class Engine:
         stems: dict[str, str] = {}
         removed: dict[str, str] = {}
         self._quality = s.quality
+        def split_vi(src):
+            """Vocals + instrumental. Fast = two specialised MDX-Net models on the GPU, else BS-Roformer."""
+            if s.quality == "fast":
+                rv = step("GPU pass: vocals (Kim Vocal 2)", M_GPU_VOCALS, src)
+                ri = step("GPU pass: instrumental (Inst HQ 4)", M_GPU_INST, src)
+                return rv["Vocals"], ri["Instrumental"]
+            r = step("Splitting vocals / instrumental (BS-Roformer)", M_VOX_BEST, src)
+            return r["Vocals"], r["Instrumental"]
+
         try:
             if s.mode == "vocals":
-                r = step("Splitting vocals / instrumental", M_VOX_FAST if s.quality == "fast" else M_VOX_BEST, source)
-                stems["Vocals"], stems["Instrumental"] = r["Vocals"], r["Instrumental"]
+                stems["Vocals"], stems["Instrumental"] = split_vi(source)
                 if s.clean:
                     r2 = step("Clean pass: removing music bleed from vocals", M_VOX_BLEEDLESS, stems["Vocals"])
                     stems["Vocals"] = r2.get("Vocals", stems["Vocals"])
@@ -282,9 +307,8 @@ class Engine:
             elif s.mode in ("four", "six"):
                 model = M_SIX if s.mode == "six" else M_FOUR
                 if s.clean:
-                    r = step("Pass 1: pulling out vocals", M_VOX_FAST if s.quality == "fast" else M_VOX_BEST, source)
-                    stems["Vocals"] = r["Vocals"]
-                    r2 = step("Pass 2: splitting the instrumental", model, r["Instrumental"])
+                    stems["Vocals"], inst = split_vi(source)
+                    r2 = step("Splitting the instrumental into stems", model, inst)
                     for k, v in r2.items():
                         if k != "Vocals":
                             stems[k] = v

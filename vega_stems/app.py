@@ -281,14 +281,19 @@ class MainWindow(QMainWindow):
         g.addWidget(self.mode, r, 1)
         r += 1
         self.quality = QComboBox()
-        self.quality.addItem("Fast — MDX-Net on the Radeon GPU (~1 min)", "fast")
-        self.quality.addItem("Best — BS-Roformer on CPU (slower)", "best")
+        self.quality.addItem("Fast — 2 MDX-Net models on the Radeon (~2 min)", "fast")
+        self.quality.addItem("Best — BS-Roformer (cleanest)", "best")
         self.quality.addItem("Max — BS-Roformer, extra overlap (slowest)", "max")
         g.addWidget(QLabel("Quality"), r, 0)
         g.addWidget(self.quality, r, 1)
         r += 1
         self.clean = QCheckBox("Clean mode — 2-pass, less bleed (slower)")
         g.addWidget(self.clean, r, 0, 1, 2)
+        r += 1
+        self.roformer_gpu = QCheckBox("Try Best / clean-up models on the Radeon (experimental)")
+        self.roformer_gpu.setToolTip("BS-Roformer normally runs on the CPU. This tries the GPU first and\n"
+                                     "finishes on the CPU automatically if it runs out of GPU memory.")
+        g.addWidget(self.roformer_gpu, r, 0, 1, 2)
         r += 1
 
         section("VOCAL CLEAN-UP")
@@ -401,7 +406,7 @@ class MainWindow(QMainWindow):
         idx(self.quality, s.value("quality2", "fast"))
         idx(self.device, s.value("device", "auto"))
         idx(self.fmt, s.value("fmt", "WAV"))
-        for name in ("clean", "dereverb", "deecho", "denoise", "backing", "keep_removed"):
+        for name in ("clean", "dereverb", "deecho", "denoise", "backing", "keep_removed", "roformer_gpu"):
             getattr(self, name).setChecked(s.value(name, "false") in (True, "true"))
         self.out_dir = s.value("out_dir", "") or ""
         self._update_out_btn()
@@ -415,7 +420,7 @@ class MainWindow(QMainWindow):
         s.setValue("quality2", self.quality.currentData())
         s.setValue("device", self.device.currentData())
         s.setValue("fmt", self.fmt.currentData())
-        for name in ("clean", "dereverb", "deecho", "denoise", "backing", "keep_removed"):
+        for name in ("clean", "dereverb", "deecho", "denoise", "backing", "keep_removed", "roformer_gpu"):
             s.setValue(name, getattr(self, name).isChecked())
         s.setValue("out_dir", self.out_dir)
         s.setValue("geometry", self.saveGeometry())
@@ -427,6 +432,7 @@ class MainWindow(QMainWindow):
             dereverb=self.dereverb.isChecked(), deecho=self.deecho.isChecked(),
             denoise=self.denoise.isChecked(), split_backing=self.backing.isChecked(),
             keep_removed=self.keep_removed.isChecked(), device=self.device.currentData(),
+            roformer_gpu=self.roformer_gpu.isChecked(),
             output_format=self.fmt.currentData(), output_dir=self.out_dir,
         )
 

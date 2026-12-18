@@ -4,12 +4,14 @@ import os
 import numpy as np
 import soundfile as sf
 
-from vega_stems.engine import (M_DEREVERB, M_INST_BLEED, M_KARAOKE, M_SIX, M_VOX_BEST, M_VOX_BLEEDLESS,
-                               M_VOX_FAST, Engine, JobSettings, plan_passes, stem_from_filename)
+from vega_stems.engine import (M_DEREVERB, M_GPU_INST, M_GPU_VOCALS, M_INST_BLEED, M_KARAOKE, M_SIX, M_VOX_BEST,
+                               M_VOX_BLEEDLESS, M_VOX_FAST, Engine, JobSettings, plan_passes, stem_from_filename)
 
 STEMS = {
     M_VOX_BEST: ["Vocals", "Instrumental"],
     M_VOX_FAST: ["Instrumental", "Vocals"],
+    M_GPU_VOCALS: ["Vocals", "Instrumental"],
+    M_GPU_INST: ["Instrumental", "Vocals"],
     M_VOX_BLEEDLESS: ["Vocals", "Instrumental"],
     M_INST_BLEED: ["Instrumental", "Bleed"],
     M_SIX: ["Vocals", "Drums", "Bass", "Guitar", "Piano", "Other"],
@@ -94,10 +96,30 @@ def test_gpu_falls_back_to_cpu(tmp_path):
     assert "switched to CPU" in r.device_used
 
 
-def test_fast_is_default_and_uses_gpu_model(tmp_path):
+def test_fast_uses_two_specialised_gpu_models(tmp_path):
     calls = []
-    make(calls).run(song(tmp_path), JobSettings(device="cpu"))
-    assert calls[0][1] == M_VOX_FAST
+    r = make(calls).run(song(tmp_path), JobSettings(device="cpu"))
+    assert [c[1] for c in calls] == [M_GPU_VOCALS, M_GPU_INST]
+    assert set(r.stems) == {"Vocals", "Instrumental"}
+    assert plan_passes(JobSettings()) == ["vocals", "instrumental"]
+
+
+def test_roformer_gpu_failure_is_not_sticky_for_mdx(tmp_path):
+    calls = []
+
+    class RoformerOOM(FakeSep):
+        def separate(self, path):
+            if self.device == "gpu" and self.model.endswith(".ckpt"):
+                raise RuntimeError("DML allocator out of memory")
+            return super().separate(path)
+
+    eng = Engine(lambda d, o, f: RoformerOOM(d, o, f, calls))
+    r = eng.run(song(tmp_path), JobSettings(mode="six", clean=True, quality="best", roformer_gpu=True))
+    assert not r.error, r.error
+    assert eng.roformer_gpu_failed and not eng.gpu_failed
+    assert calls[0] == ("cpu", M_VOX_BEST, "My Song.wav")
+    assert calls[1][0] == "gpu"  # demucs still went to the GPU
+    assert "Roformer" in r.device_used
 
 
 def test_gpu_only_reports_error(tmp_path):

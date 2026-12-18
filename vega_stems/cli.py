@@ -16,7 +16,8 @@ def run_cli(argv) -> int:
     ap = argparse.ArgumentParser(prog="VegaStems --cli")
     ap.add_argument("files", nargs="*")
     ap.add_argument("--mode", choices=list(MODES), default="vocals")
-    ap.add_argument("--quality", choices=["best", "fast"], default="best")
+    ap.add_argument("--quality", choices=["fast", "best", "max"], default="fast")
+    ap.add_argument("--roformer-gpu", action="store_true", help="experimental: try Roformer models on the GPU")
     ap.add_argument("--clean", action="store_true")
     ap.add_argument("--dereverb", action="store_true")
     ap.add_argument("--deecho", action="store_true")
@@ -43,7 +44,7 @@ def run_cli(argv) -> int:
         return 0
 
     s = JobSettings(mode=a.mode, quality=a.quality, clean=a.clean, dereverb=a.dereverb, deecho=a.deecho,
-                    denoise=a.denoise, split_backing=a.backing, device=a.device, output_format=a.format,
+                    denoise=a.denoise, split_backing=a.backing, device=a.device, roformer_gpu=a.roformer_gpu, output_format=a.format,
                     output_dir=a.out)
     eng = Engine()
     results, ok = [], True

@@ -107,6 +107,21 @@ def norm_stem(name: str) -> str:
     return table.get(key, name.strip().title())
 
 
+def free_dest(folder: Path, base: str, ext: str) -> Path:
+    """Replace an older stem with the same name — unless it's open somewhere (FL Studio, a player),
+    in which case keep it and save the new one as  'Song - Vocals (2).wav'."""
+    n = 1
+    while True:
+        dest = folder / (f"{base}{ext}" if n == 1 else f"{base} ({n}){ext}")
+        if not dest.exists():
+            return dest
+        try:
+            dest.unlink()
+            return dest
+        except OSError:  # locked (WinError 32) or read-only
+            n += 1
+
+
 def plan_passes(s: JobSettings) -> list[str]:
     """Human-readable list of the passes a job will run (used for progress + tests)."""
     p: list[str] = []
@@ -358,12 +373,10 @@ class Engine:
             for name, path in stems.items():
                 if s.mode == "cleanup" and path == source:
                     continue  # nothing was done to the original
-                dest = folder / f"{song} - {name}{ext}"
+                dest = free_dest(folder, f"{song} - {name}", ext)
                 if os.path.abspath(path) == os.path.abspath(source):
                     shutil.copy2(path, dest)
                 else:
-                    if dest.exists():
-                        dest.unlink()
                     shutil.move(path, dest)
                 res.stems[name] = str(dest)
             res.stems = dict(sorted(res.stems.items(),

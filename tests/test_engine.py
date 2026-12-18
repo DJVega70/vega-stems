@@ -134,3 +134,24 @@ def test_cleanup_mode_custom_output(tmp_path):
     assert not r.error
     assert list(r.stems) == ["Vocals"]
     assert r.stems["Vocals"].startswith(str(out))
+
+
+def test_rerun_with_locked_old_stem_keeps_going(tmp_path, monkeypatch):
+    from pathlib import Path
+    calls = []
+    src = song(tmp_path)
+    eng = make(calls)
+    first = eng.run(src, JobSettings(device="cpu"))
+    locked = first.stems["Instrumental"]
+    real_unlink = Path.unlink
+
+    def unlink(self, *a, **k):
+        if str(self) == locked:
+            raise PermissionError(32, "The process cannot access the file because it is being used by another process")
+        return real_unlink(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    second = eng.run(src, JobSettings(device="cpu"))
+    assert not second.error, second.error
+    assert second.stems["Instrumental"].endswith("My Song - Instrumental (2).wav")
+    assert second.stems["Vocals"] == first.stems["Vocals"]  # unlocked file was simply replaced

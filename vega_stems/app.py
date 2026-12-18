@@ -527,6 +527,7 @@ class MainWindow(QMainWindow):
             j.status, j.settings = "Waiting", s
             self._refresh_item(j)
         self._save_prefs()
+        self._release_player()
         self.go.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self._next()
@@ -704,6 +705,14 @@ class MainWindow(QMainWindow):
         self.player.setAudioOutput(self.audio_out)
         self.player.positionChanged.connect(self._pos_changed)
         self.player.playbackStateChanged.connect(self._state_changed)
+
+    def _release_player(self):
+        """Let go of the open stem file so a re-run can overwrite it."""
+        if self.player is not None:
+            self.player.stop()
+            self.player.setSource(QUrl())
+        self.current_stem = ""
+        self.stems.clear()
 
     def _toggle_play(self):
         if not self.current_stem or self.player is None:

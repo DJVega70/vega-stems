@@ -51,7 +51,7 @@ STEM_ORDER = ["Vocals", "Lead Vocals", "Backing Vocals", "Instrumental", "Drums"
 @dataclass
 class JobSettings:
     mode: str = "vocals"  # key of MODES
-    quality: str = "best"  # "best" | "fast"
+    quality: str = "fast"  # "fast" (GPU MDX-Net) | "best" (Roformer, CPU) | "max" (Roformer, CPU, slowest)
     clean: bool = False  # two-pass clean mode
     dereverb: bool = False
     deecho: bool = False
@@ -136,6 +136,7 @@ class Engine:
         self._factory = separator_factory or self._real_separator
         self._cache: dict = {}  # (device, fmt) -> separator
         self.gpu_failed = False  # sticky: once DirectML breaks, stay on CPU this session
+        self._quality = "best"
 
     # ------------------------------------------------------------------ devices
     @staticmethod
@@ -176,7 +177,9 @@ class Engine:
         import torch
         from audio_separator.separator import Separator
 
-        torch.set_num_threads(max(1, os.cpu_count() or 1))
+        # Leave PyTorch's thread count at its default (one per physical core). Forcing every
+        # logical thread (24 on the Ryzen AI 9 HX 370) oversubscribes the cores and runs slower.
+        overlap = {"fast": 2, "best": 2, "max": 4}.get(self._quality, 2)
         return Separator(
             log_level=logging.WARNING,
             model_file_dir=models_dir(),
@@ -185,11 +188,15 @@ class Engine:
             use_soundfile=True,
             use_directml=(device == "gpu"),
             normalization_threshold=1.0,  # don't re-normalise stems: they must still add back up
-            demucs_params={"segment_size": "Default", "shifts": 2, "overlap": 0.25, "segments_enabled": True},
+            demucs_params={"segment_size": "Default", "shifts": 1 if self._quality != "max" else 2,
+                           "overlap": 0.25, "segments_enabled": True},
+            # Roformer windows: 2 halves the work of the model default (4-8) for a tiny quality cost
+            mdxc_params={"segment_size": 256, "override_model_segment_size": False, "batch_size": 1,
+                         "overlap": overlap, "pitch_shift": 0},
         )
 
     def _separator(self, device: str, fmt: str, scratch: str):
-        key = (device, fmt)
+        key = (device, fmt, self._quality)
         sep = self._cache.get(key)
         if sep is None:
             sep = self._factory(device, scratch, fmt)
@@ -228,7 +235,7 @@ class Engine:
                 log.exception("pass %s failed on %s", model, device)
                 if device == "gpu":
                     self.gpu_failed = True
-                    self._cache.pop(("gpu", s.output_format), None)
+                    self._cache.pop(("gpu", s.output_format, self._quality), None)
                     state["note"] = f"GPU failed ({type(e).__name__}); switched to CPU"
         raise RuntimeError(f"{model}: {last_err}") from last_err
 
@@ -262,9 +269,10 @@ class Engine:
 
         stems: dict[str, str] = {}
         removed: dict[str, str] = {}
+        self._quality = s.quality
         try:
             if s.mode == "vocals":
-                r = step("Splitting vocals / instrumental", M_VOX_BEST if s.quality == "best" else M_VOX_FAST, source)
+                r = step("Splitting vocals / instrumental", M_VOX_FAST if s.quality == "fast" else M_VOX_BEST, source)
                 stems["Vocals"], stems["Instrumental"] = r["Vocals"], r["Instrumental"]
                 if s.clean:
                     r2 = step("Clean pass: removing music bleed from vocals", M_VOX_BLEEDLESS, stems["Vocals"])
@@ -274,7 +282,7 @@ class Engine:
             elif s.mode in ("four", "six"):
                 model = M_SIX if s.mode == "six" else M_FOUR
                 if s.clean:
-                    r = step("Pass 1: pulling out vocals", M_VOX_BEST, source)
+                    r = step("Pass 1: pulling out vocals", M_VOX_FAST if s.quality == "fast" else M_VOX_BEST, source)
                     stems["Vocals"] = r["Vocals"]
                     r2 = step("Pass 2: splitting the instrumental", model, r["Instrumental"])
                     for k, v in r2.items():

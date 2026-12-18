@@ -66,7 +66,7 @@ def test_vocals_basic(tmp_path):
 
 def test_clean_six_stems_two_pass(tmp_path):
     calls = []
-    s = JobSettings(mode="six", clean=True, dereverb=True, split_backing=True, keep_removed=True, device="cpu")
+    s = JobSettings(mode="six", quality="best", clean=True, dereverb=True, split_backing=True, keep_removed=True, device="cpu")
     r = make(calls).run(song(tmp_path), s)
     assert not r.error, r.error
     models = [c[1] for c in calls]
@@ -80,7 +80,7 @@ def test_clean_six_stems_two_pass(tmp_path):
 
 def test_clean_vocals(tmp_path):
     calls = []
-    r = make(calls).run(song(tmp_path), JobSettings(clean=True, device="cpu"))
+    r = make(calls).run(song(tmp_path), JobSettings(quality="best", clean=True, device="cpu"))
     assert [c[1] for c in calls] == [M_VOX_BEST, M_VOX_BLEEDLESS, M_INST_BLEED]
     assert set(r.stems) == {"Vocals", "Instrumental"}
 
@@ -92,6 +92,12 @@ def test_gpu_falls_back_to_cpu(tmp_path):
     assert not r.error
     assert calls[0][0] == "cpu" and eng.gpu_failed
     assert "switched to CPU" in r.device_used
+
+
+def test_fast_is_default_and_uses_gpu_model(tmp_path):
+    calls = []
+    make(calls).run(song(tmp_path), JobSettings(device="cpu"))
+    assert calls[0][1] == M_VOX_FAST
 
 
 def test_gpu_only_reports_error(tmp_path):

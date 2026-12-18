@@ -281,8 +281,9 @@ class MainWindow(QMainWindow):
         g.addWidget(self.mode, r, 1)
         r += 1
         self.quality = QComboBox()
-        self.quality.addItem("Best (BS-Roformer)", "best")
-        self.quality.addItem("Fast (MDX-Net)", "fast")
+        self.quality.addItem("Fast — MDX-Net on the Radeon GPU (~1 min)", "fast")
+        self.quality.addItem("Best — BS-Roformer on CPU (slower)", "best")
+        self.quality.addItem("Max — BS-Roformer, extra overlap (slowest)", "max")
         g.addWidget(QLabel("Quality"), r, 0)
         g.addWidget(self.quality, r, 1)
         r += 1
@@ -379,7 +380,7 @@ class MainWindow(QMainWindow):
 
     def _mode_changed(self):
         mode = self.mode.currentData()
-        self.quality.setEnabled(mode == "vocals")
+        self.quality.setEnabled(mode != "cleanup")
         self.clean.setEnabled(mode != "cleanup")
         if mode in ("four", "six"):
             self.clean.setText("Clean mode — pull vocals first, then split the rest")
@@ -397,7 +398,7 @@ class MainWindow(QMainWindow):
             if i >= 0:
                 combo.setCurrentIndex(i)
         idx(self.mode, s.value("mode", "vocals"))
-        idx(self.quality, s.value("quality", "best"))
+        idx(self.quality, s.value("quality2", "fast"))
         idx(self.device, s.value("device", "auto"))
         idx(self.fmt, s.value("fmt", "WAV"))
         for name in ("clean", "dereverb", "deecho", "denoise", "backing", "keep_removed"):
@@ -411,7 +412,7 @@ class MainWindow(QMainWindow):
     def _save_prefs(self):
         s = self.settings
         s.setValue("mode", self.mode.currentData())
-        s.setValue("quality", self.quality.currentData())
+        s.setValue("quality2", self.quality.currentData())
         s.setValue("device", self.device.currentData())
         s.setValue("fmt", self.fmt.currentData())
         for name in ("clean", "dereverb", "deecho", "denoise", "backing", "keep_removed"):

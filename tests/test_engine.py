@@ -155,3 +155,18 @@ def test_rerun_with_locked_old_stem_keeps_going(tmp_path, monkeypatch):
     assert not second.error, second.error
     assert second.stems["Instrumental"].endswith("My Song - Instrumental (2).wav")
     assert second.stems["Vocals"] == first.stems["Vocals"]  # unlocked file was simply replaced
+
+
+def test_gpu_only_still_finishes_roformer_on_cpu_when_experiment_fails(tmp_path):
+    calls = []
+
+    class RoformerOOM(FakeSep):
+        def separate(self, path):
+            if self.device == "gpu" and self.model.endswith(".ckpt"):
+                raise RuntimeError("Could not allocate tensor. There is not enough GPU video memory available!")
+            return super().separate(path)
+
+    r = Engine(lambda d, o, f: RoformerOOM(d, o, f, calls)).run(
+        song(tmp_path), JobSettings(quality="best", device="gpu", roformer_gpu=True))
+    assert not r.error, r.error
+    assert calls == [("cpu", M_VOX_BEST, "My Song.wav")]

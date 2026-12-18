@@ -239,7 +239,10 @@ class Engine:
             os.environ["AUDIO_SEPARATOR_FORCE_DML_MDXC"] = "1"
         else:
             os.environ.pop("AUDIO_SEPARATOR_FORCE_DML_MDXC", None)
-        for device in self._devices_for(s):
+        devices = self._devices_for(s)
+        if is_roformer and s.roformer_gpu and "cpu" not in devices:
+            devices = devices + ["cpu"]  # the experimental GPU try always promises a CPU finish
+        for device in devices:
             try:
                 sep = self._separator(device, s.output_format, scratch)
                 if getattr(sep, "_vega_loaded", None) != model:

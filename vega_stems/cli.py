@@ -32,6 +32,7 @@ def run_cli(argv) -> int:
     from . import worker
 
     worker._add_bundled_ffmpeg()
+    worker._ensure_soxr()
     from .engine import Engine
 
     if a.gpu_info:

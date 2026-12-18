@@ -67,6 +67,34 @@ def _patch_tqdm(report):
         pass
 
 
+def _ensure_soxr():
+    """librosa imports `soxr` for resampling. If its native DLL can't load, fall back to scipy."""
+    try:
+        import soxr  # noqa: F401
+        return
+    except Exception as e:  # pragma: no cover - only hit in broken frozen builds
+        import logging
+        import types
+
+        logging.getLogger("vega_stems").warning("soxr unavailable (%s); using scipy resampler", e)
+        from math import gcd
+
+        import numpy as np
+        from scipy.signal import resample_poly
+
+        def resample(x, in_rate, out_rate, quality="HQ"):
+            in_rate, out_rate = int(round(in_rate)), int(round(out_rate))
+            g = gcd(in_rate, out_rate)
+            return resample_poly(np.asarray(x), out_rate // g, in_rate // g, axis=0).astype(np.asarray(x).dtype)
+
+        mod = types.ModuleType("soxr")
+        mod.resample = resample
+        mod.__version__ = "0.0-scipy"
+        for q in ("QQ", "LQ", "MQ", "HQ", "VHQ"):
+            setattr(mod, q, q)
+        sys.modules["soxr"] = mod
+
+
 def _add_bundled_ffmpeg():
     here = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
     for cand in (os.path.join(here, "ffmpeg"), os.path.join(here, "_internal", "ffmpeg"), here):
@@ -80,6 +108,7 @@ def worker_main(cmd_q, evt_q):
     _quiet_std()
     _hide_child_consoles()
     _add_bundled_ffmpeg()
+    _ensure_soxr()
 
     current = {"cb": None}
 

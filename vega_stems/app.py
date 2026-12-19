@@ -315,10 +315,15 @@ class MainWindow(QMainWindow):
         g.addWidget(self.device, r, 1)
         r += 1
         self.fmt = QComboBox()
+        self.fmt.addItem("FLAC (lossless, smaller files)", "FLAC")
         self.fmt.addItem("WAV", "WAV")
-        self.fmt.addItem("FLAC", "FLAC")
         g.addWidget(QLabel("Format"), r, 0)
         g.addWidget(self.fmt, r, 1)
+        r += 1
+        self.match_rate = QCheckBox("Match the song's sample rate (e.g. 96 / 192 kHz)")
+        self.match_rate.setToolTip("Separation runs at 44.1 kHz. This converts the finished stems back to the\n"
+                                   "song's own rate so they drop into a hi-res FL Studio project without conversion.")
+        g.addWidget(self.match_rate, r, 0, 1, 2)
         r += 1
         self.out_btn = QPushButton()
         self.out_btn.clicked.connect(self._pick_out)
@@ -405,7 +410,8 @@ class MainWindow(QMainWindow):
         idx(self.mode, s.value("mode", "vocals"))
         idx(self.quality, s.value("quality2", "fast"))
         idx(self.device, s.value("device", "auto"))
-        idx(self.fmt, s.value("fmt", "WAV"))
+        idx(self.fmt, s.value("fmt2", "FLAC"))
+        self.match_rate.setChecked(s.value("match_rate", "true") in (True, "true"))
         for name in ("clean", "dereverb", "deecho", "denoise", "backing", "keep_removed", "roformer_gpu"):
             getattr(self, name).setChecked(s.value(name, "false") in (True, "true"))
         self.out_dir = s.value("out_dir", "") or ""
@@ -419,7 +425,8 @@ class MainWindow(QMainWindow):
         s.setValue("mode", self.mode.currentData())
         s.setValue("quality2", self.quality.currentData())
         s.setValue("device", self.device.currentData())
-        s.setValue("fmt", self.fmt.currentData())
+        s.setValue("fmt2", self.fmt.currentData())
+        s.setValue("match_rate", self.match_rate.isChecked())
         for name in ("clean", "dereverb", "deecho", "denoise", "backing", "keep_removed", "roformer_gpu"):
             s.setValue(name, getattr(self, name).isChecked())
         s.setValue("out_dir", self.out_dir)
@@ -434,6 +441,7 @@ class MainWindow(QMainWindow):
             keep_removed=self.keep_removed.isChecked(), device=self.device.currentData(),
             roformer_gpu=self.roformer_gpu.isChecked(),
             output_format=self.fmt.currentData(), output_dir=self.out_dir,
+            match_source_rate=self.match_rate.isChecked(),
         )
 
     # ------------------------------------------------------------ queue

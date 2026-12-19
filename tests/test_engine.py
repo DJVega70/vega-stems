@@ -36,7 +36,9 @@ class FakeSep:
         out = []
         for st in STEMS[self.model]:
             name = f"{base}_({st})_{self.model.split('.')[0]}.{self.fmt.lower()}"
-            sf.write(os.path.join(self.output_dir, name), np.zeros((441, 2), np.float32), 44100)
+            t = np.arange(44100) / 44100
+            tone = (0.5 * np.sin(2 * np.pi * 1000 * t)).astype(np.float32)
+            sf.write(os.path.join(self.output_dir, name), np.stack([tone, tone], 1), 44100, subtype="PCM_24")
             out.append(name)  # relative, like audio-separator
         return out
 
@@ -153,7 +155,7 @@ def test_rerun_with_locked_old_stem_keeps_going(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "unlink", unlink)
     second = eng.run(src, JobSettings(device="cpu"))
     assert not second.error, second.error
-    assert second.stems["Instrumental"].endswith("My Song - Instrumental (2).wav")
+    assert second.stems["Instrumental"].endswith("My Song - Instrumental (2).flac")
     assert second.stems["Vocals"] == first.stems["Vocals"]  # unlocked file was simply replaced
 
 
@@ -170,3 +172,26 @@ def test_gpu_only_still_finishes_roformer_on_cpu_when_experiment_fails(tmp_path)
         song(tmp_path), JobSettings(quality="best", device="gpu", roformer_gpu=True))
     assert not r.error, r.error
     assert calls == [("cpu", M_VOX_BEST, "My Song.wav")]
+
+
+def test_stems_match_hires_source_rate(tmp_path):
+    src = tmp_path / "Aja.flac"
+    sf.write(src, (np.random.default_rng(1).standard_normal((192000, 2)) * 0.1).astype(np.float32), 192000,
+             subtype="PCM_24")
+    r = make([]).run(str(src), JobSettings(device="cpu"))
+    assert not r.error, r.error
+    for p in r.stems.values():
+        info = sf.info(p)
+        assert p.endswith(".flac") and info.samplerate == 192000 and info.subtype == "PCM_24"
+        assert abs(info.duration - 1.0) < 0.01
+        y, _ = sf.read(p)
+        # the 1 kHz tone survives the conversion at the right pitch
+        spec = np.abs(np.fft.rfft(y[:, 0]))
+        assert abs(np.fft.rfftfreq(len(y), 1 / 192000)[spec.argmax()] - 1000) < 5
+
+
+def test_keep_44k_when_asked(tmp_path):
+    src = tmp_path / "Aja.flac"
+    sf.write(src, np.zeros((96000, 2), np.float32), 96000, subtype="PCM_24")
+    r = make([]).run(str(src), JobSettings(device="cpu", match_source_rate=False))
+    assert all(sf.info(p).samplerate == 44100 for p in r.stems.values())

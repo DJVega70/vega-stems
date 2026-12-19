@@ -24,7 +24,8 @@ def run_cli(argv) -> int:
     ap.add_argument("--denoise", action="store_true")
     ap.add_argument("--backing", action="store_true")
     ap.add_argument("--device", choices=["auto", "gpu", "cpu"], default="auto")
-    ap.add_argument("--format", choices=["WAV", "FLAC"], default="WAV")
+    ap.add_argument("--format", choices=["WAV", "FLAC"], default="FLAC")
+    ap.add_argument("--keep-44k", action="store_true", help="don't convert stems back to the song's sample rate")
     ap.add_argument("--out", default="")
     ap.add_argument("--json", default="", help="write results to this JSON file")
     ap.add_argument("--gpu-info", action="store_true", help="print GPU detection and exit")
@@ -44,7 +45,7 @@ def run_cli(argv) -> int:
         return 0
 
     s = JobSettings(mode=a.mode, quality=a.quality, clean=a.clean, dereverb=a.dereverb, deecho=a.deecho,
-                    denoise=a.denoise, split_backing=a.backing, device=a.device, roformer_gpu=a.roformer_gpu, output_format=a.format,
+                    denoise=a.denoise, split_backing=a.backing, device=a.device, roformer_gpu=a.roformer_gpu, output_format=a.format, match_source_rate=not a.keep_44k,
                     output_dir=a.out)
     eng = Engine()
     results, ok = [], True

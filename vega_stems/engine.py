@@ -62,7 +62,8 @@ class JobSettings:
     keep_removed: bool = False  # also save the reverb/echo/noise that was removed
     device: str = "auto"  # "auto" | "gpu" | "cpu"
     roformer_gpu: bool = False  # experimental: run Roformer models on DirectML (falls back to CPU)
-    output_format: str = "WAV"  # "WAV" | "FLAC"
+    output_format: str = "FLAC"  # "FLAC" | "WAV"
+    match_source_rate: bool = True  # resample stems back to the song's own rate (e.g. 96 / 192 kHz)
     output_dir: str = ""  # empty = next to the song, in a "Vega Stems" folder
 
 
@@ -105,6 +106,35 @@ def norm_stem(name: str) -> str:
         "nonoise": "No Noise", "noise": "Noise", "bleed": "Bleed", "karaoke": "Karaoke",
     }
     return table.get(key, name.strip().title())
+
+
+def resample_file(path: str, target_sr: int) -> None:
+    """Rewrite a stem at target_sr, keeping its bit depth (24-bit stays 24-bit)."""
+    import numpy as np
+    import soundfile as sf
+
+    info = sf.info(path)
+    if int(info.samplerate) == int(target_sr):
+        return
+    data, sr = sf.read(path, dtype="float32", always_2d=True)
+    try:
+        import soxr
+
+        out = soxr.resample(data, sr, target_sr, "VHQ")
+    except Exception:  # soxr missing/broken: polyphase resampler from scipy
+        from math import gcd
+
+        from scipy.signal import resample_poly
+
+        g = gcd(int(sr), int(target_sr))
+        out = resample_poly(data, int(target_sr) // g, int(sr) // g, axis=0)
+    out = np.clip(np.asarray(out, np.float32), -1.0, 1.0)
+    subtype = info.subtype if info.subtype in ("PCM_16", "PCM_24", "PCM_32", "FLOAT") else "PCM_24"
+    if info.format == "FLAC" and subtype not in ("PCM_16", "PCM_24"):
+        subtype = "PCM_24"
+    tmp = path + ".tmp"
+    sf.write(tmp, out, int(target_sr), subtype=subtype, format=info.format)
+    os.replace(tmp, path)
 
 
 def free_dest(folder: Path, base: str, ext: str) -> Path:
@@ -382,6 +412,17 @@ class Engine:
                 else:
                     shutil.move(path, dest)
                 res.stems[name] = str(dest)
+            if s.match_source_rate and res.stems:
+                try:
+                    import soundfile as sf
+
+                    src_sr = int(sf.info(source).samplerate)
+                except Exception:
+                    src_sr = 0  # formats soundfile can't read (e.g. m4a): leave stems at 44.1 kHz
+                if src_sr and src_sr != 44100:
+                    progress(f"Matching the song's sample rate ({src_sr / 1000:g} kHz)…", 0.99)
+                    for p in res.stems.values():
+                        resample_file(p, src_sr)
             res.stems = dict(sorted(res.stems.items(),
                                     key=lambda kv: STEM_ORDER.index(kv[0]) if kv[0] in STEM_ORDER else 99))
             progress("Done" + (f" — {state['note']}" if state["note"] else ""), 1.0)
